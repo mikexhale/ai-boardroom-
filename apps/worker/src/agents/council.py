@@ -1,11 +1,11 @@
-"""Multi-agent council orchestrator.
+"""Multi-agent council entrypoint.
 
-Phase-2 Anthropic SDK integration with prompt caching + tool use is wired
-behind `run_council`. Until ANTHROPIC_API_KEY is set, `_stub_recommendation`
-produces a deterministic fallback so the rest of the pipeline (screener →
-guardrails → broker) is testable end-to-end.
+Dispatches to the Anthropic-backed council when an API key is available,
+falling back to a deterministic stub for DRY_RUN and tests.
 """
 from __future__ import annotations
+
+import logging
 
 from src.agents.personas import ALL_PERSONAS
 from src.agents.schemas import CouncilVote, Recommendation
@@ -13,15 +13,20 @@ from src.analytics.monte_carlo import MCStats
 from src.analytics.screener import ScreenResult
 from src.config import settings
 
+log = logging.getLogger(__name__)
+
 
 def _stub_recommendation(scr: ScreenResult, mc: MCStats) -> Recommendation:
-    """Deterministic non-LLM fallback used in DRY_RUN / no-API-key smoke tests."""
+    """Deterministic non-LLM fallback used in DRY_RUN / no-API-key tests."""
     bullish = mc.prob_positive >= 0.55 and mc.expected_return > 0.01
     action = "BUY" if bullish else "HOLD"
     conviction = min(0.9, max(0.0, mc.prob_positive - 0.5) * 2)
     votes = [
-        CouncilVote(role=p.role, decision=action if p.role != "risk" else "APPROVE",
-                    rationale="stub: API key not set")
+        CouncilVote(
+            role=p.role,
+            decision=action if p.role != "risk" else "APPROVE",
+            rationale="stub: API key not set",
+        )
         for p in ALL_PERSONAS
     ]
     return Recommendation(
@@ -46,7 +51,12 @@ def run_council(scr: ScreenResult, mc: MCStats) -> Recommendation:
     """Run the full Anthropic council if a key is available, else stub."""
     if not settings.anthropic_api_key:
         return _stub_recommendation(scr, mc)
-    # Anthropic-backed council goes here in Phase 2 — see plan.
-    # For now we still return the stub to keep the pipeline deterministic
-    # until the live council is wired and tested.
-    return _stub_recommendation(scr, mc)
+
+    try:
+        from src.agents.anthropic_council import run_anthropic_council
+
+        return run_anthropic_council(scr, mc)
+    except Exception as e:  # noqa: BLE001
+        log.warning("anthropic council failed for %s: %s — falling back to stub",
+                    scr.ticker, e)
+        return _stub_recommendation(scr, mc)
